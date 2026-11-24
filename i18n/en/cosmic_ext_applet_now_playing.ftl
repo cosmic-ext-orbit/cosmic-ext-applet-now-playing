@@ -10,3 +10,7 @@ settings = Settings
 back = Back
 select-player = Select player
 automatically-switch-players = Automatically switch players
+seek-backward = Seek backward
+seek-forward = Seek forward
+seek-backward-tooltip = Seek backward 10 seconds
+seek-forward-tooltip = Seek forward 10 seconds

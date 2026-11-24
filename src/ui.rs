@@ -36,11 +36,17 @@ pub fn panel<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
                 .on_press(Message::PreviousTrack),
         );
     }
+    if model.settings.seek_backward_control_enabled {
+        content = content.push(seek_control(core, model, false));
+    }
     if model.settings.play_control_enabled {
         content = content.push(
             mouse_area(icon::from_name(transport_icon(model)).size(size.0))
                 .on_press(Message::TogglePlayPause),
         );
+    }
+    if model.settings.seek_forward_control_enabled {
+        content = content.push(seek_control(core, model, true));
     }
     if model.settings.next_control_enabled {
         content = content.push(
@@ -92,12 +98,18 @@ fn vertical_panel(core: &Core, model: &AppModel) -> Element<'static, Message> {
             Message::PreviousTrack,
         ));
     }
+    if model.settings.seek_backward_control_enabled {
+        content = content.push(seek_control(core, model, false));
+    }
     if model.settings.play_control_enabled {
         content = content.push(panel_button(
             transport_icon(model),
             fl!("toggle-play-pause"),
             Message::TogglePlayPause,
         ));
+    }
+    if model.settings.seek_forward_control_enabled {
+        content = content.push(seek_control(core, model, true));
     }
     if model.settings.next_control_enabled {
         content = content.push(panel_button(
@@ -108,6 +120,42 @@ fn vertical_panel(core: &Core, model: &AppModel) -> Element<'static, Message> {
     }
 
     content.into()
+}
+
+fn seek_control(core: &Core, model: &AppModel, forward: bool) -> Element<'static, Message> {
+    let (icon_bytes, label, message) = if forward {
+        (
+            include_bytes!("../res/icons/symbolic/seek-forward-10-symbolic.svg").as_slice(),
+            fl!("seek-forward-tooltip"),
+            Message::SeekForward,
+        )
+    } else {
+        (
+            include_bytes!("../res/icons/symbolic/seek-backward-10-symbolic.svg").as_slice(),
+            fl!("seek-backward-tooltip"),
+            Message::SeekBackward,
+        )
+    };
+    // Embed both assets for native and Flatpak builds; symbolic handles let
+    // COSMIC apply the active theme's foreground color to the SVGs.
+    let seek_icon = icon::from_svg_bytes(icon_bytes).symbolic(true);
+    let control = core
+        .applet
+        .icon_button_from_handle(seek_icon)
+        .name(label)
+        .class(panel_button_style(model.album_color))
+        .on_press(message);
+    // Match the existing inline icons' footprint on horizontal panels.
+    let control = if core.applet.is_horizontal() {
+        let size = core.applet.suggested_size(true);
+        control
+            .padding(0)
+            .width(Length::Fixed(f32::from(size.0)))
+            .height(Length::Fixed(f32::from(size.1)))
+    } else {
+        control
+    };
+    control.into()
 }
 
 fn panel_button_style(album_color: Option<cosmic::iced::Color>) -> cosmic::theme::Button {
@@ -324,8 +372,18 @@ fn settings_page<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
                 .on_toggle(Message::SetPreviousControlEnabled),
         ))
         .push(settings::item(
+            fl!("seek-backward"),
+            toggler(model.settings.seek_backward_control_enabled)
+                .on_toggle(Message::SetSeekBackwardControlEnabled),
+        ))
+        .push(settings::item(
             fl!("toggle-play-pause"),
             toggler(model.settings.play_control_enabled).on_toggle(Message::SetPlayControlEnabled),
+        ))
+        .push(settings::item(
+            fl!("seek-forward"),
+            toggler(model.settings.seek_forward_control_enabled)
+                .on_toggle(Message::SetSeekForwardControlEnabled),
         ))
         .push(settings::item(
             fl!("next-track"),

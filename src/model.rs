@@ -231,6 +231,14 @@ impl AppModel {
         self.settings.previous_control_enabled = enabled;
     }
 
+    pub fn set_seek_backward_control_enabled(&mut self, enabled: bool) {
+        self.settings.seek_backward_control_enabled = enabled;
+    }
+
+    pub fn set_seek_forward_control_enabled(&mut self, enabled: bool) {
+        self.settings.seek_forward_control_enabled = enabled;
+    }
+
     pub fn set_play_control_enabled(&mut self, enabled: bool) {
         self.settings.play_control_enabled = enabled;
     }

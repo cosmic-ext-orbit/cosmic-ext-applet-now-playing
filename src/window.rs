@@ -27,6 +27,8 @@ pub enum Message {
     SetAutomaticPlayerSwitching(bool),
     SetAlbumColorEnabled(bool),
     SetPreviousControlEnabled(bool),
+    SetSeekBackwardControlEnabled(bool),
+    SetSeekForwardControlEnabled(bool),
     SetPlayControlEnabled(bool),
     SetNextControlEnabled(bool),
     SelectPlayer(String),
@@ -35,6 +37,8 @@ pub enum Message {
     ArtworkLoaded(DownloadCompletion),
     RetryArtwork,
     PreviousTrack,
+    SeekBackward,
+    SeekForward,
     TogglePlayPause,
     NextTrack,
 }
@@ -94,6 +98,14 @@ impl cosmic::Application for Window {
                 self.model.set_previous_control_enabled(enabled);
                 self.save_settings();
             }
+            Message::SetSeekBackwardControlEnabled(enabled) => {
+                self.model.set_seek_backward_control_enabled(enabled);
+                self.save_settings();
+            }
+            Message::SetSeekForwardControlEnabled(enabled) => {
+                self.model.set_seek_forward_control_enabled(enabled);
+                self.save_settings();
+            }
             Message::SetPlayControlEnabled(enabled) => {
                 self.model.set_play_control_enabled(enabled);
                 self.save_settings();
@@ -132,6 +144,8 @@ impl cosmic::Application for Window {
             Message::TogglePlayPause => {
                 self.run_media_command(MediaCommand::TogglePlayPause);
             }
+            Message::SeekBackward => self.run_media_command(MediaCommand::SeekBackward),
+            Message::SeekForward => self.run_media_command(MediaCommand::SeekForward),
             Message::NextTrack => self.run_media_command(MediaCommand::Next),
         }
 

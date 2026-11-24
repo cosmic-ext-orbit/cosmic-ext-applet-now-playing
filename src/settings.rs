@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 const AUTOMATIC_PLAYER_SWITCHING: &str = "automatic-player-switching";
 const ALBUM_COLOR_ENABLED: &str = "album-color-enabled";
 const PREVIOUS_CONTROL_ENABLED: &str = "previous-control-enabled";
+const SEEK_BACKWARD_CONTROL_ENABLED: &str = "seek-backward-control-enabled";
+const SEEK_FORWARD_CONTROL_ENABLED: &str = "seek-forward-control-enabled";
 const PLAY_CONTROL_ENABLED: &str = "play-control-enabled";
 const NEXT_CONTROL_ENABLED: &str = "next-control-enabled";
 
@@ -13,6 +15,8 @@ pub struct AppSettings {
     pub automatic_player_switching: bool,
     pub album_color_enabled: bool,
     pub previous_control_enabled: bool,
+    pub seek_backward_control_enabled: bool,
+    pub seek_forward_control_enabled: bool,
     pub play_control_enabled: bool,
     pub next_control_enabled: bool,
 }
@@ -23,6 +27,8 @@ impl Default for AppSettings {
             automatic_player_switching: false,
             album_color_enabled: true,
             previous_control_enabled: false,
+            seek_backward_control_enabled: false,
+            seek_forward_control_enabled: false,
             play_control_enabled: true,
             next_control_enabled: false,
         }
@@ -64,6 +70,14 @@ fn load_from(directory: &Path) -> AppSettings {
         previous_control_enabled: load_bool(
             &directory.join(PREVIOUS_CONTROL_ENABLED),
             defaults.previous_control_enabled,
+        ),
+        seek_backward_control_enabled: load_bool(
+            &directory.join(SEEK_BACKWARD_CONTROL_ENABLED),
+            defaults.seek_backward_control_enabled,
+        ),
+        seek_forward_control_enabled: load_bool(
+            &directory.join(SEEK_FORWARD_CONTROL_ENABLED),
+            defaults.seek_forward_control_enabled,
         ),
         play_control_enabled: load_bool(
             &directory.join(PLAY_CONTROL_ENABLED),
@@ -115,6 +129,14 @@ fn save_to(directory: &Path, settings: AppSettings) -> io::Result<()> {
         settings.previous_control_enabled,
     )?;
     write_bool(
+        &directory.join(SEEK_BACKWARD_CONTROL_ENABLED),
+        settings.seek_backward_control_enabled,
+    )?;
+    write_bool(
+        &directory.join(SEEK_FORWARD_CONTROL_ENABLED),
+        settings.seek_forward_control_enabled,
+    )?;
+    write_bool(
         &directory.join(PLAY_CONTROL_ENABLED),
         settings.play_control_enabled,
     )?;
@@ -141,6 +163,8 @@ mod tests {
                 automatic_player_switching: false,
                 album_color_enabled: true,
                 previous_control_enabled: false,
+                seek_backward_control_enabled: false,
+                seek_forward_control_enabled: false,
                 play_control_enabled: true,
                 next_control_enabled: false,
             }
@@ -155,6 +179,8 @@ mod tests {
             automatic_player_switching: true,
             album_color_enabled: false,
             previous_control_enabled: true,
+            seek_backward_control_enabled: false,
+            seek_forward_control_enabled: false,
             play_control_enabled: false,
             next_control_enabled: true,
         };
@@ -196,6 +222,8 @@ mod tests {
                 automatic_player_switching: false,
                 album_color_enabled: false,
                 previous_control_enabled: false,
+                seek_backward_control_enabled: false,
+                seek_forward_control_enabled: false,
                 play_control_enabled: false,
                 next_control_enabled: true,
             }
@@ -209,6 +237,8 @@ mod tests {
             automatic_player_switching: false,
             album_color_enabled: true,
             previous_control_enabled: false,
+            seek_backward_control_enabled: false,
+            seek_forward_control_enabled: false,
             play_control_enabled: false,
             next_control_enabled: false,
         };
@@ -239,6 +269,57 @@ mod tests {
         assert_eq!(load_from(directory.path()), loaded);
         save_to(directory.path(), loaded).unwrap();
         assert_eq!(load_from(directory.path()), loaded);
+    }
+
+    #[test]
+    fn seek_settings_persist_independently() {
+        let directory = tempdir().unwrap();
+        for (backward, forward) in [(false, false), (true, false), (false, true), (true, true)] {
+            let expected = AppSettings {
+                seek_backward_control_enabled: backward,
+                seek_forward_control_enabled: forward,
+                ..AppSettings::default()
+            };
+            save_to(directory.path(), expected).unwrap();
+            assert_eq!(load_from(directory.path()), expected);
+        }
+    }
+
+    #[test]
+    fn previous_configuration_preserves_controls_and_defaults_seeking_off() {
+        let directory = tempdir().unwrap();
+        for (key, value) in [
+            (AUTOMATIC_PLAYER_SWITCHING, "true"),
+            (ALBUM_COLOR_ENABLED, "false"),
+            (PREVIOUS_CONTROL_ENABLED, "true"),
+            (PLAY_CONTROL_ENABLED, "false"),
+            (NEXT_CONTROL_ENABLED, "true"),
+        ] {
+            fs::write(directory.path().join(key), value).unwrap();
+        }
+        let expected = AppSettings {
+            automatic_player_switching: true,
+            album_color_enabled: false,
+            previous_control_enabled: true,
+            play_control_enabled: false,
+            next_control_enabled: true,
+            ..AppSettings::default()
+        };
+        assert_eq!(load_from(directory.path()), expected);
+        // One corrupt new setting must not affect the other or legacy settings.
+        fs::write(
+            directory.path().join(SEEK_BACKWARD_CONTROL_ENABLED),
+            "invalid",
+        )
+        .unwrap();
+        fs::write(directory.path().join(SEEK_FORWARD_CONTROL_ENABLED), "true").unwrap();
+        assert_eq!(
+            load_from(directory.path()),
+            AppSettings {
+                seek_forward_control_enabled: true,
+                ..expected
+            }
+        );
     }
 
     #[test]

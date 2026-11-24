@@ -16,6 +16,7 @@ use url::Url;
 use crate::fl;
 use crate::model::{ArtworkSource, MediaSnapshot, NowPlayingData, PlaybackState, PlayerInfo};
 
+const SEEK_INTERVAL: Duration = Duration::from_secs(10);
 const LISTENER_WAKE_INTERVAL: Duration = Duration::from_secs(1);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
@@ -24,9 +25,11 @@ const MPRIS_PLAYER_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const METADATA_PROPERTY: &str = "Metadata";
 const PLAYBACK_STATUS_PROPERTY: &str = "PlaybackStatus";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MediaCommand {
     Previous,
+    SeekBackward,
+    SeekForward,
     TogglePlayPause,
     Next,
 }
@@ -78,16 +81,19 @@ fn spawn_command_worker() -> std_mpsc::Sender<CommandRequest> {
     let (sender, receiver) = std_mpsc::channel();
     if let Err(error) = thread::Builder::new()
         .name("media-commands".to_owned())
-        .spawn(move || command_loop(&receiver))
+        .spawn(move || command_loop(&receiver, run_command))
     {
         eprintln!("unable to start MPRIS command worker: {error}");
     }
     sender
 }
 
-fn command_loop(receiver: &std_mpsc::Receiver<CommandRequest>) {
+fn command_loop(
+    receiver: &std_mpsc::Receiver<CommandRequest>,
+    mut execute: impl FnMut(&str, MediaCommand) -> Result<(), String>,
+) {
     for (selected_player, command) in receiver {
-        if let Err(error) = run_command(&selected_player, command) {
+        if let Err(error) = execute(&selected_player, command) {
             eprintln!("{error}");
         }
     }
@@ -98,6 +104,14 @@ fn command_loop(receiver: &std_mpsc::Receiver<CommandRequest>) {
 fn run_command(selected_player: &str, command: MediaCommand) -> Result<(), String> {
     let finder =
         PlayerFinder::new().map_err(|error| format!("unable to connect to MPRIS: {error}"))?;
+    dispatch_command(&finder, selected_player, command)
+}
+
+fn dispatch_command(
+    finder: &PlayerFinder,
+    selected_player: &str,
+    command: MediaCommand,
+) -> Result<(), String> {
     let players = finder
         .find_all()
         .map_err(|error| format!("unable to list MPRIS players: {error}"))?;
@@ -110,6 +124,15 @@ fn run_command(selected_player: &str, command: MediaCommand) -> Result<(), Strin
         MediaCommand::Previous => player.previous(),
         MediaCommand::TogglePlayPause => player.play_pause(),
         MediaCommand::Next => player.next(),
+        MediaCommand::SeekBackward | MediaCommand::SeekForward => {
+            player.can_control().and_then(|can_control| {
+                if can_control {
+                    player.checked_seek(seek_offset(command)).map(|_| ())
+                } else {
+                    Ok(())
+                }
+            })
+        }
     };
 
     result.map_err(|error| {
@@ -118,6 +141,17 @@ fn run_command(selected_player: &str, command: MediaCommand) -> Result<(), Strin
             player.identity()
         )
     })
+}
+
+fn seek_offset(command: MediaCommand) -> i64 {
+    // MPRIS Seek takes a signed offset in microseconds, not seconds.
+    let microseconds = i64::try_from(SEEK_INTERVAL.as_micros())
+        .expect("fixed seek interval fits MPRIS microseconds");
+    match command {
+        MediaCommand::SeekBackward => -microseconds,
+        MediaCommand::SeekForward => microseconds,
+        _ => unreachable!("seek offsets apply only to seek commands"),
+    }
 }
 
 fn monitor() -> impl cosmic::iced::futures::Stream<Item = MediaSnapshot> {
@@ -621,3 +655,7 @@ mod tests {
         assert_eq!(artwork_source("not a URL"), None);
     }
 }
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod command_tests;
