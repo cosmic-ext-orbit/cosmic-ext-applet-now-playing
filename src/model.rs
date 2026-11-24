@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use cosmic::iced::Color;
 
-use crate::album_color::dominant_album_color;
+use crate::artwork::PreparedArtwork;
 use crate::fl;
 use crate::settings::AppSettings;
 
@@ -10,6 +10,23 @@ use crate::settings::AppSettings;
 pub enum ArtworkSource {
     Local(PathBuf),
     Remote(String),
+}
+
+/// Remote URLs identify reusable covers; local paths may be overwritten by
+/// players, so include the displayed track and player in their cache identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArtworkKey {
+    pub source: ArtworkSource,
+    pub local_track: Option<(Option<String>, String, String)>,
+}
+
+impl From<ArtworkSource> for ArtworkKey {
+    fn from(source: ArtworkSource) -> Self {
+        Self {
+            source,
+            local_track: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -84,7 +101,7 @@ pub struct AppModel {
     pub popup_page: PopupPage,
     pub settings: AppSettings,
     pub album_color: Option<Color>,
-    pub album_art_path: Option<PathBuf>,
+    pub artwork: Option<PreparedArtwork>,
 }
 
 impl AppModel {
@@ -97,7 +114,7 @@ impl AppModel {
             popup_page: PopupPage::Main,
             settings,
             album_color: None,
-            album_art_path: None,
+            artwork: None,
         };
         model.apply_snapshot(snapshot);
         model
@@ -151,15 +168,27 @@ impl AppModel {
         self.now_playing.artwork_source.as_ref()
     }
 
-    pub fn apply_remote_artwork(&mut self, url: &str, path: PathBuf) -> bool {
-        if !matches!(
-            self.artwork_source(),
-            Some(ArtworkSource::Remote(current_url)) if current_url == url
-        ) {
+    #[must_use]
+    pub fn artwork_key(&self) -> Option<ArtworkKey> {
+        let source = self.artwork_source()?.clone();
+        let local_track = matches!(source, ArtworkSource::Local(_)).then(|| {
+            (
+                self.selected_player.clone(),
+                self.now_playing.title.clone(),
+                self.now_playing.artist.clone(),
+            )
+        });
+        Some(ArtworkKey {
+            source,
+            local_track,
+        })
+    }
+
+    pub fn apply_artwork(&mut self, key: &ArtworkKey, artwork: PreparedArtwork) -> bool {
+        if self.artwork_key().as_ref() != Some(key) {
             return false;
         }
-
-        self.album_art_path = Some(path);
+        self.artwork = Some(artwork);
         self.refresh_album_color();
         true
     }
@@ -170,6 +199,7 @@ impl AppModel {
     }
 
     fn refresh_now_playing(&mut self) {
+        let previous_key = self.artwork_key();
         self.now_playing = self
             .selected_player
             .as_ref()
@@ -177,18 +207,15 @@ impl AppModel {
             .map_or_else(NowPlayingData::nothing_playing, |player| {
                 player.now_playing.clone()
             });
-        self.album_art_path = match self.artwork_source() {
-            Some(ArtworkSource::Local(path)) => Some(path.clone()),
-            Some(ArtworkSource::Remote(_)) | None => None,
-        };
+        if self.artwork_key() != previous_key {
+            self.artwork = None;
+        }
         self.refresh_album_color();
     }
 
     fn refresh_album_color(&mut self) {
         self.album_color = if self.settings.album_color_enabled {
-            self.album_art_path
-                .as_deref()
-                .and_then(dominant_album_color)
+            self.artwork.as_ref().and_then(|artwork| artwork.color)
         } else {
             None
         };
@@ -299,57 +326,85 @@ mod tests {
         assert_eq!(model.popup_page, PopupPage::Main);
     }
 
-    #[test]
-    fn applies_only_artwork_for_the_current_remote_source() {
-        let mut remote_player = player("remote", PlaybackState::Playing, true);
-        remote_player.now_playing.artwork_source = Some(ArtworkSource::Remote(
-            "https://example.com/current.png".to_owned(),
-        ));
-        let mut model = AppModel::new(AppSettings::default(), snapshot(vec![remote_player]));
-
-        assert!(!model.apply_remote_artwork(
-            "https://example.com/stale.png",
-            PathBuf::from("/tmp/stale.png"),
-        ));
-        assert_eq!(model.album_art_path, None);
-        assert!(model.apply_remote_artwork(
-            "https://example.com/current.png",
-            PathBuf::from("/tmp/current.png"),
-        ));
-        assert_eq!(
-            model.album_art_path,
-            Some(PathBuf::from("/tmp/current.png"))
-        );
+    fn artwork() -> PreparedArtwork {
+        PreparedArtwork {
+            path: PathBuf::from("/cache/cover.png"),
+            handle: cosmic::widget::icon::from_raster_pixels(1, 1, vec![220, 30, 30, 255]),
+            color: Some(Color::from_rgb8(220, 30, 30)),
+        }
     }
 
     #[test]
-    fn local_artwork_is_immediately_renderable() {
-        let mut local_player = player("local", PlaybackState::Playing, true);
-        local_player.now_playing.artwork_source = Some(ArtworkSource::Local(PathBuf::from(
-            "/music/cover.png",
-        )));
-
-        let model = AppModel::new(AppSettings::default(), snapshot(vec![local_player]));
-        assert_eq!(
-            model.album_art_path,
-            Some(PathBuf::from("/music/cover.png"))
-        );
+    fn repeated_updates_and_playback_changes_preserve_resolved_artwork() {
+        for source in [
+            ArtworkSource::Local("/music/cover".into()),
+            ArtworkSource::Remote("https://example.com/cover".into()),
+        ] {
+            let mut current = player("player", PlaybackState::Playing, true);
+            current.now_playing.artwork_source = Some(source.clone());
+            let mut model = AppModel::new(AppSettings::default(), snapshot(vec![current.clone()]));
+            assert!(model.apply_artwork(&model.artwork_key().unwrap(), artwork()));
+            for state in [
+                PlaybackState::Playing,
+                PlaybackState::Paused,
+                PlaybackState::Stopped,
+            ] {
+                current.now_playing.state = state;
+                model.apply_snapshot(snapshot(vec![current.clone()]));
+                assert_eq!(model.artwork.as_ref().unwrap().path, artwork().path);
+                assert_eq!(model.album_color, artwork().color);
+            }
+        }
     }
 
     #[test]
-    fn resolved_remote_artwork_refreshes_album_color() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("cover.png");
-        image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 30, 30, 255]))
-            .save(&path)
-            .unwrap();
-        let url = "https://example.com/cover.png";
-        let mut remote_player = player("remote", PlaybackState::Playing, true);
-        remote_player.now_playing.artwork_source =
-            Some(ArtworkSource::Remote(url.to_owned()));
-        let mut model = AppModel::new(AppSettings::default(), snapshot(vec![remote_player]));
+    fn source_changes_clear_artwork_and_reject_stale_results() {
+        let mut current = player("player", PlaybackState::Playing, true);
+        let source = ArtworkSource::Remote("https://example.com/a".into());
+        current.now_playing.artwork_source = Some(source.clone());
+        let mut model = AppModel::new(AppSettings::default(), snapshot(vec![current.clone()]));
+        model.apply_artwork(&source.clone().into(), artwork());
+        for next in [Some(ArtworkSource::Local("/music/b".into())), None] {
+            current.now_playing.artwork_source = next;
+            model.apply_snapshot(snapshot(vec![current.clone()]));
+            assert!(model.artwork.is_none());
+            assert!(model.album_color.is_none());
+            assert!(!model.apply_artwork(&source.clone().into(), artwork()));
+        }
+    }
 
-        assert!(model.apply_remote_artwork(url, path));
-        assert!(model.album_color.is_some());
+    #[test]
+    fn album_color_settings_reuse_processed_color_and_artwork() {
+        let source = ArtworkSource::Remote("https://example.com/a".into());
+        let mut current = player("player", PlaybackState::Playing, true);
+        current.now_playing.artwork_source = Some(source.clone());
+        let mut model = AppModel::new(AppSettings::default(), snapshot(vec![current]));
+        model.set_album_color_enabled(false);
+        model.apply_artwork(&source.clone().into(), artwork());
+        assert!(model.album_color.is_none());
+        model.set_album_color_enabled(true);
+        assert_eq!(model.album_color, artwork().color);
+        model.set_album_color_enabled(false);
+        assert!(model.album_color.is_none());
+        assert!(model.artwork.is_some());
+        let mut neutral = artwork();
+        neutral.color = None;
+        model.apply_artwork(&source.clone().into(), neutral);
+        model.set_album_color_enabled(true);
+        assert!(model.album_color.is_none());
+    }
+    #[test]
+    fn reused_local_path_is_reloaded_for_a_new_track_and_rejects_old_results() {
+        let mut current = player("player", PlaybackState::Playing, true);
+        current.now_playing.artwork_source = Some(ArtworkSource::Local("/music/cover".into()));
+        let mut model = AppModel::new(AppSettings::default(), snapshot(vec![current.clone()]));
+        let old_key = model.artwork_key().unwrap();
+        assert!(model.apply_artwork(&old_key, artwork()));
+        current.now_playing.title = "Next track".into();
+        model.apply_snapshot(snapshot(vec![current]));
+        assert!(model.artwork.is_none());
+        assert_ne!(model.artwork_key().unwrap(), old_key);
+        assert!(!model.apply_artwork(&old_key, artwork()));
+        assert!(model.apply_artwork(&model.artwork_key().unwrap(), artwork()));
     }
 }

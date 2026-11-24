@@ -6,7 +6,7 @@ use cosmic::{Action, Element, Task};
 
 use crate::artwork::{self, ArtworkCache, DownloadCompletion, Resolution};
 use crate::media::{self, MediaCommand};
-use crate::model::{AppModel, ArtworkSource, MediaSnapshot, PopupPage};
+use crate::model::{AppModel, MediaSnapshot, PopupPage};
 use crate::{settings, ui};
 
 const ID: &str = "com.github.DiegoMMR.CosmicExtAppletNowPlaying";
@@ -32,6 +32,7 @@ pub enum Message {
     PopupClosed(Id),
     MediaChanged(MediaSnapshot),
     ArtworkLoaded(DownloadCompletion),
+    RetryArtwork,
     PreviousTrack,
     TogglePlayPause,
     NextTrack,
@@ -117,8 +118,10 @@ impl cosmic::Application for Window {
                 }
                 return self.resolve_artwork();
             }
+            Message::RetryArtwork => return self.resolve_artwork(),
             Message::ArtworkLoaded(completion) => {
-                self.finish_artwork_download(completion);
+                self.finish_artwork_download(&completion);
+                return self.resolve_artwork();
             }
             Message::PreviousTrack => self.run_media_command(MediaCommand::Previous),
             Message::TogglePlayPause => {
@@ -131,7 +134,21 @@ impl cosmic::Application for Window {
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
-        media::subscription().map(Message::MediaChanged)
+        let media = media::subscription().map(Message::MediaChanged);
+        let retry_pending = self.model.artwork.is_none()
+            && self.model.artwork_key().is_some_and(|source| {
+                self.artwork_cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.retry_pending(&source))
+            });
+        if retry_pending {
+            Subscription::batch([
+                media,
+                cosmic::iced::time::every(artwork::RETRY_COOLDOWN).map(|_| Message::RetryArtwork),
+            ])
+        } else {
+            media
+        }
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -145,16 +162,19 @@ impl cosmic::Application for Window {
 
 impl Window {
     fn resolve_artwork(&mut self) -> Task<Action<Message>> {
-        let Some(ArtworkSource::Remote(url)) = self.model.artwork_source().cloned() else {
+        let Some(source) = self.model.artwork_key() else {
             return Task::none();
         };
+        if self.model.artwork.is_some() {
+            return Task::none();
+        }
         let Some(cache) = self.artwork_cache.as_mut() else {
             return Task::none();
         };
 
-        match cache.resolve(&url) {
-            Resolution::Cached(path) => {
-                self.model.apply_remote_artwork(&url, path);
+        match cache.resolve(&source) {
+            Resolution::Cached(artwork) => {
+                self.model.apply_artwork(&source, artwork);
                 Task::none()
             }
             Resolution::Pending => Task::none(),
@@ -162,20 +182,17 @@ impl Window {
         }
     }
 
-    fn finish_artwork_download(&mut self, completion: DownloadCompletion) {
-        let is_current = matches!(
-            self.model.artwork_source(),
-            Some(ArtworkSource::Remote(url)) if url == &completion.url
-        );
+    fn finish_artwork_download(&mut self, completion: &DownloadCompletion) {
+        let is_current = self.model.artwork_key().as_ref() == Some(&completion.key);
         if let Err(error) = &completion.result {
-            eprintln!("unable to load remote artwork {}: {error}", completion.url);
+            eprintln!("unable to load artwork {:?}: {error}", completion.key);
         }
 
         let Some(cache) = self.artwork_cache.as_mut() else {
             return;
         };
-        if let Some(path) = cache.complete(&completion, is_current) {
-            self.model.apply_remote_artwork(&completion.url, path);
+        if let Some(artwork) = cache.complete(completion, is_current) {
+            self.model.apply_artwork(&completion.key, artwork);
         }
     }
 
@@ -194,11 +211,10 @@ impl Window {
             |_| Default::default(),
             move |state: &mut Window| {
                 let popup = Id::unique();
-                let mut popup_settings =
-                    state
-                        .core
-                        .applet
-                        .get_popup_settings(parent, popup, None, None, None);
+                let mut popup_settings = state
+                    .core
+                    .applet
+                    .get_popup_settings(parent, popup, None, None, None);
                 popup_settings.positioner.size_limits = Limits::NONE
                     .max_width(370.0)
                     .min_width(200.0)
@@ -226,17 +242,25 @@ impl Window {
 }
 
 fn artwork_download_task(request: artwork::DownloadRequest) -> Task<Action<Message>> {
-    let failed_url = request.url.clone();
+    let source = request.key.clone();
     let (sender, receiver) = cosmic::iced::futures::channel::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(artwork::download(request));
-    });
+    let spawned = std::thread::Builder::new()
+        .name("artwork".to_owned())
+        .spawn(move || {
+            let _ = sender.send(artwork::download(request));
+        });
 
     Task::perform(
         async move {
-            receiver.await.unwrap_or_else(|_| DownloadCompletion {
-                url: failed_url,
-                result: Err("artwork worker stopped unexpectedly".to_owned()),
+            let result = match spawned {
+                Ok(_) => receiver
+                    .await
+                    .map_err(|_| "artwork worker stopped unexpectedly".to_owned()),
+                Err(error) => Err(format!("unable to start artwork worker: {error}")),
+            };
+            result.unwrap_or_else(|error| DownloadCompletion {
+                key: source,
+                result: Err(error),
             })
         },
         |completion| cosmic::Action::App(Message::ArtworkLoaded(completion)),

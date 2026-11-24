@@ -16,6 +16,13 @@ pub fn panel<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
         return core.applet.autosize_window(text("")).into();
     }
 
+    if !core.applet.is_horizontal() {
+        return core
+            .applet
+            .autosize_window(vertical_panel(core, model))
+            .into();
+    }
+
     let size = core.applet.suggested_size(true);
     let padding = core.applet.suggested_padding(true);
     let mut content = Row::new()
@@ -50,32 +57,78 @@ pub fn panel<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))),
     );
 
-    let album_color = model.album_color;
     let button = button::custom(content)
         .width(Length::Shrink)
         .height(Length::Shrink)
         .name(fl!("now-playing"))
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |focused, theme| {
-                let base = theme.active(focused, false, &cosmic::theme::Button::AppletIcon);
-                applet_button(base, album_color)
-            }),
-            disabled: Box::new(move |theme| {
-                let base = theme.disabled(&cosmic::theme::Button::AppletIcon);
-                applet_button(base, album_color)
-            }),
-            hovered: Box::new(move |focused, theme| {
-                let base = theme.hovered(focused, false, &cosmic::theme::Button::AppletIcon);
-                applet_button(base, album_color.map(|color| shift_color(color, 0.07)))
-            }),
-            pressed: Box::new(move |focused, theme| {
-                let base = theme.pressed(focused, false, &cosmic::theme::Button::AppletIcon);
-                applet_button(base, album_color.map(|color| shift_color(color, -0.08)))
-            }),
-        })
+        .class(panel_button_style(model.album_color))
         .on_press(Message::TogglePopup);
 
     core.applet.autosize_window(button).into()
+}
+
+// Use separate native applet buttons so each enabled control has its own hit
+// target, without nesting transport controls inside the popup button.
+fn vertical_panel(core: &Core, model: &AppModel) -> Element<'static, Message> {
+    let panel_button = |icon_name: &'static str, label: String, message| {
+        core.applet
+            .icon_button(icon_name)
+            .name(label)
+            .class(panel_button_style(model.album_color))
+            .on_press(message)
+    };
+    let mut content = Column::new()
+        .align_x(cosmic::iced::Alignment::Center)
+        .push(panel_button(
+            "audio-x-generic-symbolic",
+            fl!("now-playing"),
+            Message::TogglePopup,
+        ));
+
+    if model.settings.previous_control_enabled {
+        content = content.push(panel_button(
+            "media-skip-backward-symbolic",
+            fl!("previous-track"),
+            Message::PreviousTrack,
+        ));
+    }
+    if model.settings.play_control_enabled {
+        content = content.push(panel_button(
+            transport_icon(model),
+            fl!("toggle-play-pause"),
+            Message::TogglePlayPause,
+        ));
+    }
+    if model.settings.next_control_enabled {
+        content = content.push(panel_button(
+            "media-skip-forward-symbolic",
+            fl!("next-track"),
+            Message::NextTrack,
+        ));
+    }
+
+    content.into()
+}
+
+fn panel_button_style(album_color: Option<cosmic::iced::Color>) -> cosmic::theme::Button {
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| {
+            let base = theme.active(focused, false, &cosmic::theme::Button::AppletIcon);
+            applet_button(base, album_color)
+        }),
+        disabled: Box::new(move |theme| {
+            let base = theme.disabled(&cosmic::theme::Button::AppletIcon);
+            applet_button(base, album_color)
+        }),
+        hovered: Box::new(move |focused, theme| {
+            let base = theme.hovered(focused, false, &cosmic::theme::Button::AppletIcon);
+            applet_button(base, album_color.map(|color| shift_color(color, 0.07)))
+        }),
+        pressed: Box::new(move |focused, theme| {
+            let base = theme.pressed(focused, false, &cosmic::theme::Button::AppletIcon);
+            applet_button(base, album_color.map(|color| shift_color(color, -0.08)))
+        }),
+    }
 }
 
 pub fn popup<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
@@ -120,7 +173,7 @@ fn main_popup<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
             Message::ShowSettings,
         ));
 
-    let artwork = model.album_art_path.as_ref().map_or_else(
+    let artwork = model.artwork.as_ref().map_or_else(
         || {
             icon::from_name("audio-x-generic-symbolic")
                 .size(artwork_size)
@@ -129,8 +182,8 @@ fn main_popup<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
                 .width(Length::Fixed(f32::from(artwork_size)))
                 .content_fit(ContentFit::Contain)
         },
-        |path| {
-            icon::icon(icon::from_path(path.clone()))
+        |artwork| {
+            icon::icon(artwork.handle.clone())
                 .height(Length::Fixed(f32::from(artwork_size)))
                 .width(Length::Fixed(f32::from(artwork_size)))
                 .content_fit(ContentFit::Contain)
@@ -267,13 +320,11 @@ fn settings_page<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
         ))
         .push(settings::item(
             fl!("toggle-play-pause"),
-            toggler(model.settings.play_control_enabled)
-                .on_toggle(Message::SetPlayControlEnabled),
+            toggler(model.settings.play_control_enabled).on_toggle(Message::SetPlayControlEnabled),
         ))
         .push(settings::item(
             fl!("next-track"),
-            toggler(model.settings.next_control_enabled)
-                .on_toggle(Message::SetNextControlEnabled),
+            toggler(model.settings.next_control_enabled).on_toggle(Message::SetNextControlEnabled),
         ))
         .into()
 }

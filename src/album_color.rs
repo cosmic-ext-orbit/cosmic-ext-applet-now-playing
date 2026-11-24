@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use cosmic::iced::Color;
 
 #[allow(clippy::float_cmp)]
@@ -94,9 +92,8 @@ fn normalize_album_color(color: Color) -> Color {
     )
 }
 
-pub fn dominant_album_color(path: &Path) -> Option<Color> {
-    let image = image::open(path).ok()?.to_rgba8();
-    let thumb = image::imageops::thumbnail(&image, 32, 32);
+pub fn dominant_album_color(image: &image::DynamicImage) -> Option<Color> {
+    let thumb = image.thumbnail(32, 32).to_rgba8();
 
     let mut sum_r = 0.0f32;
     let mut sum_g = 0.0f32;
@@ -155,13 +152,9 @@ fn byte_value_to_u8(value: f32) -> u8 {
 mod tests {
     use super::*;
     use image::{Rgba, RgbaImage};
-    use tempfile::tempdir;
 
     fn color_from_image(pixel: Rgba<u8>) -> Option<Color> {
-        let directory = tempdir().unwrap();
-        let path = directory.path().join("cover.png");
-        RgbaImage::from_pixel(4, 4, pixel).save(&path).unwrap();
-        dominant_album_color(&path)
+        dominant_album_color(&RgbaImage::from_pixel(4, 4, pixel).into())
     }
 
     #[test]
