@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+const AUTOMATIC_PLAYER_SWITCHING: &str = "automatic-player-switching";
 const ALBUM_COLOR_ENABLED: &str = "album-color-enabled";
 const PREVIOUS_CONTROL_ENABLED: &str = "previous-control-enabled";
 const PLAY_CONTROL_ENABLED: &str = "play-control-enabled";
@@ -9,6 +10,7 @@ const NEXT_CONTROL_ENABLED: &str = "next-control-enabled";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AppSettings {
+    pub automatic_player_switching: bool,
     pub album_color_enabled: bool,
     pub previous_control_enabled: bool,
     pub play_control_enabled: bool,
@@ -18,6 +20,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            automatic_player_switching: false,
             album_color_enabled: true,
             previous_control_enabled: false,
             play_control_enabled: true,
@@ -50,6 +53,10 @@ fn load_from(directory: &Path) -> AppSettings {
     let defaults = AppSettings::default();
 
     AppSettings {
+        automatic_player_switching: load_bool(
+            &directory.join(AUTOMATIC_PLAYER_SWITCHING),
+            defaults.automatic_player_switching,
+        ),
         album_color_enabled: load_bool(
             &directory.join(ALBUM_COLOR_ENABLED),
             defaults.album_color_enabled,
@@ -85,18 +92,20 @@ fn read_bool(path: &Path) -> io::Result<bool> {
     match value.trim() {
         "true" => Ok(true),
         "false" => Ok(false),
-        invalid => {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid boolean setting: {invalid}"),
-            ))
-        }
+        invalid => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid boolean setting: {invalid}"),
+        )),
     }
 }
 
 fn save_to(directory: &Path, settings: AppSettings) -> io::Result<()> {
     fs::create_dir_all(directory)?;
 
+    write_bool(
+        &directory.join(AUTOMATIC_PLAYER_SWITCHING),
+        settings.automatic_player_switching,
+    )?;
     write_bool(
         &directory.join(ALBUM_COLOR_ENABLED),
         settings.album_color_enabled,
@@ -129,6 +138,7 @@ mod tests {
         assert_eq!(
             AppSettings::default(),
             AppSettings {
+                automatic_player_switching: false,
                 album_color_enabled: true,
                 previous_control_enabled: false,
                 play_control_enabled: true,
@@ -142,6 +152,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let path = directory.path().join("nested");
         let expected = AppSettings {
+            automatic_player_switching: true,
             album_color_enabled: false,
             previous_control_enabled: true,
             play_control_enabled: false,
@@ -182,6 +193,7 @@ mod tests {
         assert_eq!(
             load_from(directory.path()),
             AppSettings {
+                automatic_player_switching: false,
                 album_color_enabled: false,
                 previous_control_enabled: false,
                 play_control_enabled: false,
@@ -194,6 +206,7 @@ mod tests {
     fn supports_all_controls_disabled() {
         let directory = tempdir().unwrap();
         let expected = AppSettings {
+            automatic_player_switching: false,
             album_color_enabled: true,
             previous_control_enabled: false,
             play_control_enabled: false,
@@ -203,6 +216,29 @@ mod tests {
         save_to(directory.path(), expected).unwrap();
 
         assert_eq!(load_from(directory.path()), expected);
+    }
+
+    #[test]
+    fn legacy_settings_without_automatic_switching_remain_compatible() {
+        let directory = tempdir().unwrap();
+        for (key, value) in [
+            (ALBUM_COLOR_ENABLED, "false"),
+            (PREVIOUS_CONTROL_ENABLED, "true"),
+            (PLAY_CONTROL_ENABLED, "false"),
+            (NEXT_CONTROL_ENABLED, "true"),
+        ] {
+            fs::write(directory.path().join(key), value).unwrap();
+        }
+        let loaded = load_from(directory.path());
+        assert!(!loaded.automatic_player_switching);
+        assert!(!loaded.album_color_enabled);
+        assert!(loaded.previous_control_enabled);
+        assert!(!loaded.play_control_enabled);
+        assert!(loaded.next_control_enabled);
+        fs::write(directory.path().join(AUTOMATIC_PLAYER_SWITCHING), "invalid").unwrap();
+        assert_eq!(load_from(directory.path()), loaded);
+        save_to(directory.path(), loaded).unwrap();
+        assert_eq!(load_from(directory.path()), loaded);
     }
 
     #[test]

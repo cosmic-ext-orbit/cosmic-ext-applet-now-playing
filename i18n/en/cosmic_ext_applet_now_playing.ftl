@@ -9,3 +9,4 @@ use-album-colors = Use album colors
 settings = Settings
 back = Back
 select-player = Select player
+automatically-switch-players = Automatically switch players

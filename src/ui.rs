@@ -310,6 +310,11 @@ fn settings_page<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
         .padding(12)
         .push(page_header(size.0, fl!("settings")))
         .push(settings::item(
+            fl!("automatically-switch-players"),
+            toggler(model.settings.automatic_player_switching)
+                .on_toggle(Message::SetAutomaticPlayerSwitching),
+        ))
+        .push(settings::item(
             fl!("use-album-colors"),
             toggler(model.settings.album_color_enabled).on_toggle(Message::SetAlbumColorEnabled),
         ))

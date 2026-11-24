@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc as std_mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -179,7 +179,7 @@ fn monitor_loop(output: &mut mpsc::Sender<MediaSnapshot>) {
                 }
             }
 
-            let snapshot = match scan(&finder) {
+            let snapshot = match scan_with_changes(&finder, event_monitor.take_playback_changes()) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     eprintln!("unable to refresh MPRIS players after an event: {error}");
@@ -199,6 +199,7 @@ fn monitor_loop(output: &mut mpsc::Sender<MediaSnapshot>) {
 struct EventMonitor {
     connection: Connection,
     refresh_requested: Arc<AtomicBool>,
+    playback_changes: Arc<Mutex<Vec<(String, PlaybackState)>>>,
 }
 
 impl EventMonitor {
@@ -206,18 +207,32 @@ impl EventMonitor {
         let connection = Connection::new_session()?;
         let refresh_requested = Arc::new(AtomicBool::new(false));
 
+        let playback_changes = Arc::new(Mutex::new(Vec::new()));
+        let properties_changes = Arc::clone(&playback_changes);
         let properties_flag = Arc::clone(&refresh_requested);
         let properties_rule =
             MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged")
                 .with_path(MPRIS_PATH);
         connection.add_match(
             properties_rule,
-            move |change: PropertiesPropertiesChanged, _, _| {
+            move |change: PropertiesPropertiesChanged, _, message| {
                 if is_relevant_properties_change(
                     &change.interface_name,
                     &change.changed_properties,
                     &change.invalidated_properties,
                 ) {
+                    if let Some(state) = change
+                        .changed_properties
+                        .get(PLAYBACK_STATUS_PROPERTY)
+                        .and_then(|value| value.0.as_str())
+                        .and_then(status_from_signal)
+                        && let Some(sender) = message.sender()
+                    {
+                        properties_changes
+                            .lock()
+                            .unwrap()
+                            .push((sender.to_string(), state));
+                    }
                     properties_flag.store(true, Ordering::Release);
                 }
                 true
@@ -225,14 +240,22 @@ impl EventMonitor {
         )?;
 
         let owner_flag = Arc::clone(&refresh_requested);
-        let owner_rule =
-            MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged")
-                .with_sender("org.freedesktop.DBus")
-                .with_path("/org/freedesktop/DBus");
+        let owner_changes = Arc::clone(&playback_changes);
+        let owner_rule = MatchRule::new_signal("org.freedesktop.DBus", "NameOwnerChanged")
+            .with_sender("org.freedesktop.DBus")
+            .with_path("/org/freedesktop/DBus");
         connection.add_match(
             owner_rule,
             move |(name, old_owner, new_owner): (String, String, String), _, _| {
                 if is_mpris_owner_change(&name, &old_owner, &new_owner) {
+                    if !old_owner.is_empty() {
+                        // A name can be reused before the next scan. Forget the
+                        // old owner's status so a replacement can start playback.
+                        owner_changes
+                            .lock()
+                            .unwrap()
+                            .push((name, PlaybackState::Unknown));
+                    }
                     owner_flag.store(true, Ordering::Release);
                 }
                 true
@@ -242,7 +265,12 @@ impl EventMonitor {
         Ok(Self {
             connection,
             refresh_requested,
+            playback_changes,
         })
+    }
+
+    fn take_playback_changes(&self) -> Vec<(String, PlaybackState)> {
+        std::mem::take(&mut *self.playback_changes.lock().unwrap())
     }
 
     fn process_next_batch(&self) -> Result<bool, dbus::Error> {
@@ -295,20 +323,42 @@ fn send_snapshot_if_changed(
     true
 }
 
-fn snapshot_has_changed(
-    last_sent: &Option<MediaSnapshot>,
-    snapshot: &MediaSnapshot,
-) -> bool {
-    last_sent.as_ref() != Some(snapshot)
+fn snapshot_has_changed(last_sent: &Option<MediaSnapshot>, snapshot: &MediaSnapshot) -> bool {
+    !snapshot.playback_changes.is_empty()
+        || last_sent.as_ref().map(|previous| &previous.players) != Some(&snapshot.players)
 }
 
 fn scan(finder: &PlayerFinder) -> Result<MediaSnapshot, mpris::FindingError> {
-    let players = finder
-        .find_all()?
-        .iter()
-        .map(player_info)
-        .collect::<Vec<_>>();
-    Ok(MediaSnapshot { players })
+    scan_with_changes(finder, Vec::new())
+}
+
+fn scan_with_changes(
+    finder: &PlayerFinder,
+    changes: Vec<(String, PlaybackState)>,
+) -> Result<MediaSnapshot, mpris::FindingError> {
+    let players = finder.find_all()?;
+    let playback_changes = changes
+        .into_iter()
+        .flat_map(|(sender, state)| {
+            players
+                .iter()
+                .filter(move |player| player.unique_name() == sender || player.bus_name() == sender)
+                .map(move |player| (player.bus_name().to_owned(), state))
+        })
+        .collect();
+    Ok(MediaSnapshot {
+        players: players.iter().map(player_info).collect(),
+        playback_changes,
+    })
+}
+
+fn status_from_signal(value: &str) -> Option<PlaybackState> {
+    match value {
+        "Playing" => Some(PlaybackState::Playing),
+        "Paused" => Some(PlaybackState::Paused),
+        "Stopped" => Some(PlaybackState::Stopped),
+        _ => None,
+    }
 }
 
 fn player_info(player: &mpris::Player) -> PlayerInfo {
@@ -398,9 +448,9 @@ fn has_valid_percent_encoding(value: &str) -> bool {
 mod tests {
     use super::{
         MPRIS_PLAYER_INTERFACE, artwork_source, is_mpris_owner_change,
-        is_relevant_properties_change, snapshot_has_changed,
+        is_relevant_properties_change, snapshot_has_changed, status_from_signal,
     };
-    use crate::model::{ArtworkSource, MediaSnapshot};
+    use crate::model::{ArtworkSource, MediaSnapshot, PlaybackState};
     use dbus::arg::{PropMap, Variant};
     use std::path::PathBuf;
 
@@ -484,6 +534,31 @@ mod tests {
     }
 
     #[test]
+    fn identical_final_state_still_delivers_new_playback_events() {
+        let snapshot = MediaSnapshot {
+            playback_changes: vec![
+                ("player".into(), PlaybackState::Paused),
+                ("player".into(), PlaybackState::Playing),
+            ],
+            ..MediaSnapshot::default()
+        };
+        // Two successive pause/resume batches can have identical contents.
+        assert!(snapshot_has_changed(&Some(snapshot.clone()), &snapshot));
+        assert!(!snapshot_has_changed(
+            &Some(snapshot),
+            &MediaSnapshot::default()
+        ));
+    }
+
+    #[test]
+    fn parses_only_known_playback_status_signals() {
+        assert_eq!(status_from_signal("Playing"), Some(PlaybackState::Playing));
+        assert_eq!(status_from_signal("Paused"), Some(PlaybackState::Paused));
+        assert_eq!(status_from_signal("Stopped"), Some(PlaybackState::Stopped));
+        assert_eq!(status_from_signal("invalid"), None);
+    }
+
+    #[test]
     fn parses_local_file_urls() {
         assert_eq!(
             artwork_source("file:///home/user/Music/Album%20Art.png"),
@@ -493,9 +568,7 @@ mod tests {
         );
         assert_eq!(
             artwork_source("file://localhost/home/user/M%C3%BAsica.png"),
-            Some(ArtworkSource::Local(PathBuf::from(
-                "/home/user/Música.png"
-            )))
+            Some(ArtworkSource::Local(PathBuf::from("/home/user/Música.png")))
         );
     }
 

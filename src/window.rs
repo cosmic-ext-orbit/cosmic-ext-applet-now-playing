@@ -24,6 +24,7 @@ pub enum Message {
     ShowMain,
     ShowPlayerList,
     ShowSettings,
+    SetAutomaticPlayerSwitching(bool),
     SetAlbumColorEnabled(bool),
     SetPreviousControlEnabled(bool),
     SetPlayControlEnabled(bool),
@@ -81,6 +82,10 @@ impl cosmic::Application for Window {
             Message::ShowMain => self.model.set_popup_page(PopupPage::Main),
             Message::ShowPlayerList => self.model.set_popup_page(PopupPage::PlayerList),
             Message::ShowSettings => self.model.set_popup_page(PopupPage::Settings),
+            Message::SetAutomaticPlayerSwitching(enabled) => {
+                self.model.settings.automatic_player_switching = enabled;
+                self.save_settings();
+            }
             Message::SetAlbumColorEnabled(enabled) => {
                 self.model.set_album_color_enabled(enabled);
                 self.save_settings();
