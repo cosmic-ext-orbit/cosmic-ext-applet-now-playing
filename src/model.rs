@@ -207,14 +207,14 @@ impl AppModel {
 
         self.initialized = true;
         self.players = snapshot.players;
-        self.refresh_now_playing(previous_key);
+        self.refresh_now_playing(previous_key.as_ref());
     }
 
     pub fn select_player(&mut self, id: String) {
         if self.players.iter().any(|player| player.id == id) {
             let previous_key = self.artwork_key();
             self.selected_player = Some(id);
-            self.refresh_now_playing(previous_key);
+            self.refresh_now_playing(previous_key.as_ref());
         }
     }
 
@@ -282,7 +282,7 @@ impl AppModel {
         self.now_playing.has_usable_metadata
     }
 
-    fn refresh_now_playing(&mut self, previous_key: Option<ArtworkKey>) {
+    fn refresh_now_playing(&mut self, previous_key: Option<&ArtworkKey>) {
         self.now_playing = self
             .selected_player
             .as_ref()
@@ -290,7 +290,7 @@ impl AppModel {
             .map_or_else(NowPlayingData::nothing_playing, |player| {
                 player.now_playing.clone()
             });
-        if self.artwork_key() != previous_key {
+        if self.artwork_key().as_ref() != previous_key {
             self.artwork = None;
         }
         self.refresh_album_color();

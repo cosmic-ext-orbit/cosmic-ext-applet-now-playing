@@ -345,7 +345,7 @@ fn send_snapshot_if_changed(
     last_sent: &mut Option<MediaSnapshot>,
     snapshot: MediaSnapshot,
 ) -> bool {
-    if !snapshot_has_changed(last_sent, &snapshot) {
+    if !snapshot_has_changed(last_sent.as_ref(), &snapshot) {
         return true;
     }
 
@@ -357,9 +357,9 @@ fn send_snapshot_if_changed(
     true
 }
 
-fn snapshot_has_changed(last_sent: &Option<MediaSnapshot>, snapshot: &MediaSnapshot) -> bool {
+fn snapshot_has_changed(last_sent: Option<&MediaSnapshot>, snapshot: &MediaSnapshot) -> bool {
     !snapshot.playback_changes.is_empty()
-        || last_sent.as_ref().map(|previous| &previous.players) != Some(&snapshot.players)
+        || last_sent.map(|previous| &previous.players) != Some(&snapshot.players)
 }
 
 fn scan(finder: &PlayerFinder) -> Result<MediaSnapshot, mpris::FindingError> {
@@ -563,8 +563,8 @@ mod tests {
     fn suppresses_identical_snapshots() {
         let snapshot = MediaSnapshot::default();
 
-        assert!(snapshot_has_changed(&None, &snapshot));
-        assert!(!snapshot_has_changed(&Some(snapshot.clone()), &snapshot));
+        assert!(snapshot_has_changed(None, &snapshot));
+        assert!(!snapshot_has_changed(Some(&snapshot), &snapshot));
     }
 
     #[test]
@@ -577,9 +577,9 @@ mod tests {
             ..MediaSnapshot::default()
         };
         // Two successive pause/resume batches can have identical contents.
-        assert!(snapshot_has_changed(&Some(snapshot.clone()), &snapshot));
+        assert!(snapshot_has_changed(Some(&snapshot), &snapshot));
         assert!(!snapshot_has_changed(
-            &Some(snapshot),
+            Some(&snapshot),
             &MediaSnapshot::default()
         ));
     }

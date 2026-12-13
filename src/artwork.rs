@@ -458,7 +458,12 @@ mod tests {
         cache.complete_at(&failure, true, now);
         assert!(cache.retry_pending(&source));
         assert!(matches!(
-            cache.resolve_at(&source, now + (RETRY_COOLDOWN - Duration::from_millis(1))),
+            cache.resolve_at(
+                &source,
+                now + (RETRY_COOLDOWN
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap())
+            ),
             Resolution::Pending
         ));
         let Resolution::Download(request) = cache.resolve_at(&source, now + RETRY_COOLDOWN) else {

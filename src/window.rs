@@ -1,6 +1,6 @@
 use cosmic::app::Core;
 use cosmic::iced::{Limits, Subscription, window, window::Id};
-use cosmic::surface::action::{app_popup, destroy_popup};
+use cosmic::surface::action::{LiveSettings, app_popup, destroy_popup};
 use cosmic::surface::surface_task;
 use cosmic::{Action, Element, Task};
 
@@ -117,7 +117,7 @@ impl cosmic::Application for Window {
             Message::SelectPlayer(id) => {
                 self.model.select_player(id);
                 self.model.set_popup_page(PopupPage::Main);
-                return self.resolve_artwork();
+                return self.refresh_media();
             }
             Message::PopupClosed(id) => {
                 if self.popup == Some(id) {
@@ -127,13 +127,7 @@ impl cosmic::Application for Window {
             }
             Message::MediaChanged(snapshot) => {
                 self.model.apply_snapshot(snapshot);
-                if !self.model.has_active_media()
-                    && let Some(popup) = self.popup.take()
-                {
-                    self.model.set_popup_page(PopupPage::Main);
-                    return surface_task(destroy_popup(popup));
-                }
-                return self.resolve_artwork();
+                return self.refresh_media();
             }
             Message::RetryArtwork => return self.resolve_artwork(),
             Message::ArtworkLoaded(completion) => {
@@ -180,6 +174,16 @@ impl cosmic::Application for Window {
 }
 
 impl Window {
+    fn refresh_media(&mut self) -> Task<Action<Message>> {
+        if !self.model.has_active_media()
+            && let Some(popup) = self.popup.take()
+        {
+            self.model.set_popup_page(PopupPage::Main);
+            return surface_task(destroy_popup(popup));
+        }
+        self.resolve_artwork()
+    }
+
     fn resolve_artwork(&mut self) -> Task<Action<Message>> {
         let Some(source) = self.model.artwork_key() else {
             return Task::none();
@@ -227,7 +231,7 @@ impl Window {
         };
 
         surface_task(app_popup::<Window>(
-            |_| Default::default(),
+            |_| LiveSettings::default(),
             move |state: &mut Window| {
                 let popup = Id::unique();
                 let mut popup_settings = state
@@ -284,4 +288,46 @@ fn artwork_download_task(request: artwork::DownloadRequest) -> Task<Action<Messa
         },
         |completion| cosmic::Action::App(Message::ArtworkLoaded(completion)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{NowPlayingData, PlayerInfo};
+
+    #[test]
+    fn selecting_an_empty_player_closes_and_resets_the_popup() {
+        let mut playing = NowPlayingData::nothing_playing();
+        playing.has_usable_metadata = true;
+        let model = AppModel::new(
+            settings::AppSettings::default(),
+            MediaSnapshot {
+                players: vec![
+                    PlayerInfo {
+                        id: "playing".into(),
+                        identity: "Playing".into(),
+                        now_playing: playing,
+                    },
+                    PlayerInfo {
+                        id: "empty".into(),
+                        identity: "Empty".into(),
+                        now_playing: NowPlayingData::nothing_playing(),
+                    },
+                ],
+                ..MediaSnapshot::default()
+            },
+        );
+        let mut window = Window {
+            core: Core::default(),
+            popup: Some(Id::unique()),
+            model,
+            artwork_cache: None,
+        };
+        window.model.set_popup_page(PopupPage::PlayerList);
+        let _ = cosmic::Application::update(&mut window, Message::SelectPlayer("empty".into()));
+        assert_eq!(window.model.selected_player.as_deref(), Some("empty"));
+        assert!(!window.model.has_active_media());
+        assert!(window.popup.is_none());
+        assert_eq!(window.model.popup_page, PopupPage::Main);
+    }
 }

@@ -44,3 +44,46 @@ macro_rules! fl {
         i18n_embed_fl::fl!($crate::i18n::LANGUAGE_LOADER, $message_id, $($args), *)
     }};
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_languages_cover_all_labels_and_unknown_languages_fall_back() {
+        let english = Localizations::get("en/cosmic_ext_applet_now_playing.ftl").unwrap();
+        let english = std::str::from_utf8(&english.data).unwrap();
+        let keys: Vec<_> = english
+            .lines()
+            .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+            .collect();
+        for locale in ["en", "cs", "es", "nl", "pl", "sv", "uk"] {
+            let file =
+                Localizations::get(&format!("{locale}/cosmic_ext_applet_now_playing.ftl")).unwrap();
+            let contents = std::str::from_utf8(&file.data).unwrap();
+            let loader = fluent_language_loader!();
+            i18n_embed::select(&loader, &Localizations, &[locale.parse().unwrap()]).unwrap();
+            for key in &keys {
+                assert!(
+                    contents
+                        .lines()
+                        .any(|line| line.starts_with(&format!("{key} = "))),
+                    "missing {key} in {locale}"
+                );
+                let translated = loader.get(key);
+                assert!(!translated.is_empty());
+                assert_ne!(&translated, key);
+            }
+        }
+        let loader = fluent_language_loader!();
+        i18n_embed::select(&loader, &Localizations, &["zz".parse().unwrap()]).unwrap();
+        assert_eq!(
+            loader.get("seek-forward-tooltip"),
+            "Seek forward 10 seconds"
+        );
+        assert_eq!(
+            loader.get("automatically-switch-players"),
+            "Automatically switch players"
+        );
+    }
+}

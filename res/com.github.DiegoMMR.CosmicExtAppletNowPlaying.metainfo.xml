@@ -54,6 +54,18 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.3" date="2026-12-13">
+      <description>
+        <ul>
+          <li>Added compact controls for vertical panels</li>
+          <li>Added optional automatic player selection when playback starts or resumes</li>
+          <li>Added configurable 10-second seek backward and forward panel controls</li>
+          <li>Improved artwork performance, caching, synchronization, and retry behavior</li>
+          <li>Completed translations for the new settings and controls</li>
+          <li>Fixed an empty popup after selecting a player with no active track</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.2" date="2026-11-24">
       <description>
         <ul>
