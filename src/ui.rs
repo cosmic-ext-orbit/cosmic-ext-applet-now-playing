@@ -3,7 +3,7 @@ use cosmic::app::Core;
 use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::{ContentFit, Length};
 use cosmic::widget::{
-    Column, Row, button, button::Catalog, icon, mouse_area, settings, text, toggler,
+    Column, Row, button, button::Catalog, icon, mouse_area, scrollable, settings, text, toggler,
 };
 
 use crate::fl;
@@ -179,7 +179,7 @@ fn panel_button_style(album_color: Option<cosmic::iced::Color>) -> cosmic::theme
     }
 }
 
-pub fn popup<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
+pub fn popup<'a>(core: &Core, model: &'a AppModel, height: Option<f32>) -> Element<'a, Message> {
     if !model.has_active_media() {
         return core.applet.popup_container(text("")).into();
     }
@@ -190,7 +190,12 @@ pub fn popup<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
         PopupPage::Settings => settings_page(core, model),
     };
 
-    core.applet.popup_container(content).into()
+    let popup = core.applet.popup_container(content);
+    if model.popup_page == PopupPage::Main {
+        popup.into()
+    } else {
+        popup.max_height(height.unwrap_or(480.0).min(480.0)).into()
+    }
 }
 
 fn main_popup<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
@@ -327,12 +332,16 @@ fn player_list<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
                             .push(
                                 Column::new()
                                     .spacing(1)
-                                    .push(text(player.identity.as_str()))
+                                    .push(
+                                        text(player.identity.as_str())
+                                            .wrapping(Wrapping::WordOrGlyph),
+                                    )
                                     .push(
                                         text(player.track())
                                             .size(size.0.saturating_sub(3))
                                             .wrapping(Wrapping::WordOrGlyph),
-                                    ),
+                                    )
+                                    .width(Length::Fill),
                             ),
                     )
                     .width(Length::Fill)
@@ -347,49 +356,66 @@ fn player_list<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
         .spacing(12)
         .padding(12)
         .push(header)
-        .push(list)
+        .push(scrollable(list).height(Length::Shrink))
         .into()
 }
 
 fn settings_page<'a>(core: &Core, model: &'a AppModel) -> Element<'a, Message> {
     let size = core.applet.suggested_size(true);
-    Column::new()
+    let items = Column::new()
         .spacing(12)
-        .padding(12)
-        .push(page_header(size.0, fl!("settings")))
-        .push(settings::item(
+        .push(setting_item(
             fl!("automatically-switch-players"),
             toggler(model.settings.automatic_player_switching)
                 .on_toggle(Message::SetAutomaticPlayerSwitching),
         ))
-        .push(settings::item(
+        .push(setting_item(
             fl!("use-album-colors"),
             toggler(model.settings.album_color_enabled).on_toggle(Message::SetAlbumColorEnabled),
         ))
-        .push(settings::item(
+        .push(setting_item(
             fl!("previous-track"),
             toggler(model.settings.previous_control_enabled)
                 .on_toggle(Message::SetPreviousControlEnabled),
         ))
-        .push(settings::item(
+        .push(setting_item(
             fl!("seek-backward"),
             toggler(model.settings.seek_backward_control_enabled)
                 .on_toggle(Message::SetSeekBackwardControlEnabled),
         ))
-        .push(settings::item(
+        .push(setting_item(
             fl!("toggle-play-pause"),
             toggler(model.settings.play_control_enabled).on_toggle(Message::SetPlayControlEnabled),
         ))
-        .push(settings::item(
+        .push(setting_item(
             fl!("seek-forward"),
             toggler(model.settings.seek_forward_control_enabled)
                 .on_toggle(Message::SetSeekForwardControlEnabled),
         ))
-        .push(settings::item(
+        .push(setting_item(
             fl!("next-track"),
             toggler(model.settings.next_control_enabled).on_toggle(Message::SetNextControlEnabled),
-        ))
+        ));
+    Column::new()
+        .spacing(12)
+        .padding(12)
+        .push(page_header(size.0, fl!("settings")))
+        .push(scrollable(items).height(Length::Shrink))
         .into()
+}
+
+fn setting_item<'a>(
+    label: String,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    settings::item_row(vec![
+        text(label)
+            .width(Length::Fill)
+            .wrapping(Wrapping::WordOrGlyph)
+            .into(),
+        control.into(),
+    ])
+    .into()
 }
 
 fn page_header(size: u16, title: String) -> Element<'static, Message> {
@@ -425,5 +451,97 @@ fn transport_icon(model: &AppModel) -> &'static str {
         PlaybackState::Paused | PlaybackState::Stopped | PlaybackState::Unknown => {
             "media-playback-start-symbolic"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{MediaSnapshot, NowPlayingData, PlayerInfo};
+    use crate::settings::AppSettings;
+    use cosmic::iced::advanced::{renderer::Headless, widget::Tree};
+    use cosmic::iced::{Font, Limits, Size};
+
+    fn renderer() -> cosmic::Renderer {
+        cosmic::iced::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+            Font::default(),
+            16.0.into(),
+            Some("tiny-skia"),
+        ))
+        .expect("software renderer")
+    }
+
+    fn layout(
+        element: &mut Element<'_, Message>,
+        renderer: &cosmic::Renderer,
+        height: f32,
+    ) -> cosmic::iced::advanced::layout::Node {
+        let mut tree = Tree::new(element.as_widget());
+        element.as_widget_mut().layout(
+            &mut tree,
+            renderer,
+            &Limits::new(Size::ZERO, Size::new(360.0, height)),
+        )
+    }
+
+    fn has_overflowing_child(node: &cosmic::iced::advanced::layout::Node) -> bool {
+        node.children().iter().any(|child| {
+            child.bounds().height > node.bounds().height + 1.0 || has_overflowing_child(child)
+        })
+    }
+
+    #[test]
+    fn large_player_lists_and_settings_fit_short_viewports_and_scroll() {
+        let renderer = renderer();
+        let core = Core::default();
+        let players = (0..30)
+            .map(|index| PlayerInfo {
+                id: index.to_string(),
+                identity: "Long player name without truncation ".repeat(4),
+                now_playing: NowPlayingData {
+                    has_usable_metadata: true,
+                    title: "Long title ".repeat(8),
+                    text: "Long title and artist ".repeat(8),
+                    ..NowPlayingData::nothing_playing()
+                },
+            })
+            .collect();
+        let mut model = AppModel::new(
+            AppSettings::default(),
+            MediaSnapshot {
+                players,
+                ..MediaSnapshot::default()
+            },
+        );
+        for page in [PopupPage::PlayerList, PopupPage::Settings] {
+            model.set_popup_page(page);
+            let mut element = popup(&core, &model, Some(180.0));
+            let node = layout(&mut element, &renderer, 180.0);
+            assert!(node.bounds().height <= 180.0, "{page:?} exceeds viewport");
+            assert!(
+                has_overflowing_child(&node),
+                "{page:?} should retain scrollable content"
+            );
+        }
+        let mut element = popup(&core, &model, None);
+        let node = layout(&mut element, &renderer, 1000.0);
+        assert!(
+            node.bounds().height < 480.0,
+            "normal settings should shrink to their content"
+        );
+    }
+
+    #[test]
+    fn long_setting_labels_wrap_without_pushing_the_toggle_outside_the_row() {
+        let renderer = renderer();
+        let mut element =
+            setting_item("A long translated setting label ".repeat(10), toggler(true));
+        let node = layout(&mut element, &renderer, 1000.0);
+        assert!(node.bounds().height > 30.0);
+        assert!(
+            node.children()
+                .iter()
+                .all(|child| child.bounds().x + child.bounds().width <= node.bounds().width + 1.0)
+        );
     }
 }

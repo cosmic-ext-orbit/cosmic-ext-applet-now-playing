@@ -14,6 +14,7 @@ const ID: &str = "com.github.DiegoMMR.CosmicExtAppletNowPlaying";
 pub struct Window {
     core: Core,
     popup: Option<Id>,
+    popup_height: Option<f32>,
     model: AppModel,
     artwork_cache: Option<ArtworkCache>,
 }
@@ -58,7 +59,9 @@ impl cosmic::Application for Window {
     }
 
     fn init(core: Core, _flags: Self::Flags) -> (Self, Task<Action<Self::Message>>) {
-        let model = AppModel::new(settings::load(), media::initial_snapshot());
+        // The subscription supplies the initial scan from its background thread,
+        // including local artwork file versions.
+        let model = AppModel::new(settings::load(), MediaSnapshot::default());
         let artwork_cache = match ArtworkCache::new() {
             Ok(cache) => Some(cache),
             Err(error) => {
@@ -69,6 +72,7 @@ impl cosmic::Application for Window {
         let mut window = Self {
             core,
             popup: None,
+            popup_height: None,
             model,
             artwork_cache,
         };
@@ -80,12 +84,18 @@ impl cosmic::Application for Window {
         Some(Message::PopupClosed(id))
     }
 
+    fn on_window_resize(&mut self, id: Id, _width: f32, height: f32) {
+        if self.popup == Some(id) && height.is_finite() && height > 0.0 {
+            self.popup_height = Some(height);
+        }
+    }
+
     fn update(&mut self, message: Message) -> Task<Action<Self::Message>> {
         match message {
             Message::TogglePopup => return self.toggle_popup(),
-            Message::ShowMain => self.model.set_popup_page(PopupPage::Main),
-            Message::ShowPlayerList => self.model.set_popup_page(PopupPage::PlayerList),
-            Message::ShowSettings => self.model.set_popup_page(PopupPage::Settings),
+            Message::ShowMain => self.show_page(PopupPage::Main),
+            Message::ShowPlayerList => self.show_page(PopupPage::PlayerList),
+            Message::ShowSettings => self.show_page(PopupPage::Settings),
             Message::SetAutomaticPlayerSwitching(enabled) => {
                 self.model.settings.automatic_player_switching = enabled;
                 self.save_settings();
@@ -126,6 +136,11 @@ impl cosmic::Application for Window {
                 }
             }
             Message::MediaChanged(snapshot) => {
+                if self.model.popup_page == PopupPage::PlayerList
+                    && self.model.players.len() != snapshot.players.len()
+                {
+                    self.popup_height = None;
+                }
                 self.model.apply_snapshot(snapshot);
                 return self.refresh_media();
             }
@@ -169,11 +184,18 @@ impl cosmic::Application for Window {
     }
 
     fn view_window(&self, _id: Id) -> Element<'_, Message> {
-        ui::popup(&self.core, &self.model)
+        ui::popup(&self.core, &self.model, self.popup_height)
     }
 }
 
 impl Window {
+    fn show_page(&mut self, page: PopupPage) {
+        // Allow the next page to request its natural height. A subsequent
+        // compositor configure can constrain it, enabling scrolling on short outputs.
+        self.popup_height = None;
+        self.model.set_popup_page(page);
+    }
+
     fn refresh_media(&mut self) -> Task<Action<Message>> {
         if !self.model.has_active_media()
             && let Some(popup) = self.popup.take()
@@ -220,6 +242,7 @@ impl Window {
     }
 
     fn toggle_popup(&mut self) -> Task<Action<Message>> {
+        self.popup_height = None;
         if let Some(popup) = self.popup.take() {
             self.model.set_popup_page(PopupPage::Main);
             return surface_task(destroy_popup(popup));
@@ -243,12 +266,15 @@ impl Window {
                     .min_width(200.0)
                     .min_height(200.0)
                     .max_height(1080.0);
+                // XDG positioner resize_y: let the compositor fit a tall popup
+                // to its output; on_window_resize supplies the scroll viewport.
+                popup_settings.positioner.constraint_adjustment |= 32;
                 state.popup = Some(popup);
 
                 popup_settings
             },
             Some(Box::new(|state: &Window| {
-                ui::popup(&state.core, &state.model).map(cosmic::Action::App)
+                ui::popup(&state.core, &state.model, state.popup_height).map(cosmic::Action::App)
             })),
         ))
     }
@@ -320,6 +346,7 @@ mod tests {
         let mut window = Window {
             core: Core::default(),
             popup: Some(Id::unique()),
+            popup_height: None,
             model,
             artwork_cache: None,
         };
@@ -329,5 +356,25 @@ mod tests {
         assert!(!window.model.has_active_media());
         assert!(window.popup.is_none());
         assert_eq!(window.model.popup_page, PopupPage::Main);
+    }
+
+    #[test]
+    fn popup_viewport_uses_its_configure_and_resets_when_navigating() {
+        let id = Id::unique();
+        let mut window = Window {
+            core: Core::default(),
+            popup: Some(id),
+            popup_height: None,
+            model: AppModel::new(settings::AppSettings::default(), MediaSnapshot::default()),
+            artwork_cache: None,
+        };
+        cosmic::Application::on_window_resize(&mut window, Id::unique(), 360.0, 180.0);
+        assert!(window.popup_height.is_none());
+        cosmic::Application::on_window_resize(&mut window, id, 360.0, 180.0);
+        assert_eq!(window.popup_height, Some(180.0));
+        let _ = cosmic::Application::update(&mut window, Message::ShowSettings);
+        assert!(window.popup_height.is_none());
+        cosmic::Application::on_window_resize(&mut window, id, 360.0, f32::NAN);
+        assert!(window.popup_height.is_none());
     }
 }

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,30 @@ const MAX_OUTPUT_DIMENSION: u32 = 512;
 const MAX_DECODE_ALLOCATION: u64 = 96 * 1024 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15);
 pub const RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Cheap local-file identity, sampled only by background workers. The change
+/// time and inode also detect same-sized rewrites and atomic replacements.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalArtworkVersion {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl LocalArtworkVersion {
+    pub fn read(path: &std::path::Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            length: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct PreparedArtwork {
@@ -194,6 +219,10 @@ fn download_inner(request: &DownloadRequest) -> Result<PreparedArtwork, String> 
                 .map_err(|error| format!("unable to read response: {error}"))?
         }
         ArtworkSource::Local(path) => {
+            let expected = request.key.local_track.as_ref().map(|track| &track.version);
+            if expected.is_some_and(|version| *version != LocalArtworkVersion::read(path)) {
+                return Err("local artwork changed before loading".to_owned());
+            }
             let file = std::fs::File::open(path)
                 .map_err(|error| format!("unable to open artwork: {error}"))?;
             let mut bytes = Vec::new();
@@ -202,6 +231,9 @@ fn download_inner(request: &DownloadRequest) -> Result<PreparedArtwork, String> 
                 .map_err(|error| format!("unable to read artwork: {error}"))?;
             if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
                 return Err("local artwork is too large".to_owned());
+            }
+            if expected.is_some_and(|version| *version != LocalArtworkVersion::read(path)) {
+                return Err("local artwork changed while loading".to_owned());
             }
             bytes
         }
@@ -274,6 +306,86 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
+
+    fn local_key(path: &std::path::Path) -> ArtworkKey {
+        ArtworkKey {
+            source: ArtworkSource::Local(path.to_owned()),
+            local_track: Some(Box::new(crate::model::LocalArtworkKey {
+                player: Some("player".into()),
+                track_id: None,
+                title: "Same title".into(),
+                artist: "Same artist".into(),
+                version: LocalArtworkVersion::read(path),
+            })),
+        }
+    }
+
+    #[test]
+    fn changed_local_files_get_new_cache_entries_and_reject_obsolete_jobs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cover");
+        std::fs::write(&path, png_bytes(2, 2)).unwrap();
+        let old = local_key(&path);
+        let mut cache = ArtworkCache::new().unwrap();
+        let Resolution::Download(request) = cache.resolve(&old) else {
+            panic!("expected job")
+        };
+        assert!(cache.complete(&download(request), true).is_some());
+        // Same path/title/artist and no track ID; the file version is sufficient.
+        std::fs::write(&path, png_bytes(16, 8)).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let new = local_key(&path);
+        assert_ne!(old, new);
+        let Resolution::Download(request) = cache.resolve(&new) else {
+            panic!("must not reuse stale pixels")
+        };
+        assert!(cache.complete(&download(request), true).is_some());
+        assert!(matches!(cache.resolve(&new), Resolution::Cached(_)));
+        let obsolete = DownloadRequest {
+            key: old,
+            path: directory.path().join("unused.png"),
+        };
+        assert!(download(obsolete).result.is_err());
+    }
+
+    #[test]
+    fn atomic_replacement_with_same_length_and_mtime_changes_file_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cover");
+        std::fs::write(&path, b"old").unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let old = LocalArtworkVersion::read(&path).unwrap();
+        let replacement = directory.path().join("replacement");
+        std::fs::write(&replacement, b"new").unwrap();
+        std::fs::File::open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert_ne!(LocalArtworkVersion::read(&path).as_ref(), Some(&old));
+    }
+
+    #[test]
+    fn missing_local_file_can_recover_without_changing_track_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cover");
+        let missing = local_key(&path);
+        let mut cache = ArtworkCache::new().unwrap();
+        let Resolution::Download(request) = cache.resolve(&missing) else {
+            panic!("expected job")
+        };
+        assert!(cache.complete(&download(request), true).is_none());
+        std::fs::write(&path, png_bytes(2, 2)).unwrap();
+        let recovered = local_key(&path);
+        assert_ne!(missing, recovered);
+        let Resolution::Download(request) = cache.resolve(&recovered) else {
+            panic!("new file version bypasses old failure cooldown")
+        };
+        assert!(cache.complete(&download(request), true).is_some());
+    }
 
     fn remote(url: &str) -> ArtworkKey {
         ArtworkSource::Remote(url.to_owned()).into()

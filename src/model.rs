@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use cosmic::iced::Color;
 
-use crate::artwork::PreparedArtwork;
+use crate::artwork::{LocalArtworkVersion, PreparedArtwork};
 use crate::fl;
 use crate::settings::AppSettings;
 
@@ -14,11 +14,20 @@ pub enum ArtworkSource {
 }
 
 /// Remote URLs identify reusable covers; local paths may be overwritten by
-/// players, so include the displayed track and player in their cache identity.
+/// players, so include track/player identity and a background-sampled file version.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArtworkKey {
     pub source: ArtworkSource,
-    pub local_track: Option<(Option<String>, String, String)>,
+    pub local_track: Option<Box<LocalArtworkKey>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LocalArtworkKey {
+    pub player: Option<String>,
+    pub track_id: Option<String>,
+    pub title: String,
+    pub artist: String,
+    pub version: Option<LocalArtworkVersion>,
 }
 
 impl From<ArtworkSource> for ArtworkKey {
@@ -46,6 +55,8 @@ pub struct NowPlayingData {
     pub artist: String,
     pub state: PlaybackState,
     pub artwork_source: Option<ArtworkSource>,
+    pub track_id: Option<String>,
+    pub local_artwork_version: Option<LocalArtworkVersion>,
     pub has_usable_metadata: bool,
 }
 
@@ -58,6 +69,8 @@ impl NowPlayingData {
             artist: String::new(),
             state: PlaybackState::Stopped,
             artwork_source: None,
+            track_id: None,
+            local_artwork_version: None,
             has_usable_metadata: false,
         }
     }
@@ -106,6 +119,7 @@ pub struct AppModel {
     pub album_color: Option<Color>,
     pub artwork: Option<PreparedArtwork>,
     playback_starts: HashMap<String, u64>,
+    pending_starts: HashSet<String>,
     playback_sequence: u64,
     initialized: bool,
 }
@@ -122,6 +136,7 @@ impl AppModel {
             album_color: None,
             artwork: None,
             playback_starts: HashMap::new(),
+            pending_starts: HashSet::new(),
             playback_sequence: 0,
             initialized: false,
         };
@@ -137,7 +152,7 @@ impl AppModel {
             .map(|player| (player.id.clone(), player.now_playing.state))
             .collect();
         let mut started = Vec::new();
-        if self.initialized {
+        if self.initialized || !snapshot.playback_changes.is_empty() {
             // Signals preserve pause/resume and cross-player ordering even when the
             // final scan contains the same statuses as the previous snapshot.
             for (id, state) in &snapshot.playback_changes {
@@ -159,30 +174,49 @@ impl AppModel {
                 }
             }
         }
-        let mut automatic_selection = None;
+        let mut candidates = HashSet::new();
         for id in started {
             self.playback_sequence += 1;
             self.playback_starts
                 .insert(id.clone(), self.playback_sequence);
-            if snapshot
-                .players
-                .iter()
-                .any(|player| player.id == id && player.now_playing.has_usable_metadata)
-            {
-                automatic_selection = Some(id);
-            }
+            candidates.insert(id);
         }
+        // PlaybackStatus can arrive before Metadata. Remember the start's original
+        // sequence until metadata becomes usable, without inventing another start.
+        self.pending_starts.extend(candidates.iter().cloned());
+        self.pending_starts.retain(|id| {
+            snapshot.players.iter().any(|player| {
+                &player.id == id && player.now_playing.state == PlaybackState::Playing
+            })
+        });
+        candidates.extend(self.pending_starts.iter().cloned());
+        let automatic_selection = snapshot
+            .players
+            .iter()
+            .filter(|player| {
+                candidates.contains(&player.id) && player.now_playing.has_usable_metadata
+            })
+            .max_by_key(|player| self.playback_starts.get(&player.id).copied().unwrap_or(0))
+            .map(|player| player.id.clone());
         self.playback_starts
             .retain(|id, _| snapshot.players.iter().any(|p| &p.id == id));
-        let selected_is_available = self
-            .selected_player
-            .as_ref()
-            .is_some_and(|selected| snapshot.players.iter().any(|player| &player.id == selected));
+        let selected = self.selected_player.as_ref().and_then(|selected| {
+            snapshot
+                .players
+                .iter()
+                .find(|player| &player.id == selected)
+        });
 
         if self.settings.automatic_player_switching {
             if let Some(id) = automatic_selection {
+                let sequence = self.playback_starts[&id];
+                self.pending_starts.retain(|id| {
+                    self.playback_starts
+                        .get(id)
+                        .is_some_and(|start| *start > sequence)
+                });
                 self.selected_player = Some(id);
-            } else if !selected_is_available {
+            } else if !selected.is_some_and(|player| player.now_playing.has_usable_metadata) {
                 self.selected_player = snapshot
                     .players
                     .iter()
@@ -200,18 +234,22 @@ impl AppModel {
                     })
                     .map(|player| player.id.clone());
             }
-        } else if !selected_is_available {
-            self.selected_player =
-                preferred_player(&snapshot.players).map(|player| player.id.clone());
+        } else {
+            self.pending_starts.clear();
+            if selected.is_none() {
+                self.selected_player =
+                    preferred_player(&snapshot.players).map(|player| player.id.clone());
+            }
         }
 
-        self.initialized = true;
+        self.initialized |= !snapshot.players.is_empty();
         self.players = snapshot.players;
         self.refresh_now_playing(previous_key.as_ref());
     }
 
     pub fn select_player(&mut self, id: String) {
         if self.players.iter().any(|player| player.id == id) {
+            self.pending_starts.clear();
             let previous_key = self.artwork_key();
             self.selected_player = Some(id);
             self.refresh_now_playing(previous_key.as_ref());
@@ -256,11 +294,13 @@ impl AppModel {
     pub fn artwork_key(&self) -> Option<ArtworkKey> {
         let source = self.artwork_source()?.clone();
         let local_track = matches!(source, ArtworkSource::Local(_)).then(|| {
-            (
-                self.selected_player.clone(),
-                self.now_playing.title.clone(),
-                self.now_playing.artist.clone(),
-            )
+            Box::new(LocalArtworkKey {
+                player: self.selected_player.clone(),
+                track_id: self.now_playing.track_id.clone(),
+                title: self.now_playing.title.clone(),
+                artist: self.now_playing.artist.clone(),
+                version: self.now_playing.local_artwork_version.clone(),
+            })
         });
         Some(ArtworkKey {
             source,
@@ -331,6 +371,8 @@ mod tests {
                 artist: "Artist".to_owned(),
                 state,
                 artwork_source: None,
+                track_id: None,
+                local_artwork_version: None,
                 has_usable_metadata: has_metadata,
             },
         }
@@ -479,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_alone_never_selects_a_player_that_started_without_a_track() {
+    fn delayed_metadata_completes_a_playback_start_only_once() {
         let one = player("one", PlaybackState::Paused, true);
         let mut two = player("two", PlaybackState::Stopped, false);
         let mut model = automatic_model(vec![one.clone(), two.clone()]);
@@ -488,12 +530,178 @@ mod tests {
         assert_eq!(model.selected_player.as_deref(), Some("one"));
         two.now_playing.has_usable_metadata = true;
         model.apply_snapshot(snapshot(vec![one.clone(), two.clone()]));
+        assert_eq!(model.selected_player.as_deref(), Some("two"));
+        model.select_player("one".into());
+        model.apply_snapshot(snapshot(vec![one.clone(), two.clone()]));
         assert_eq!(model.selected_player.as_deref(), Some("one"));
         two.now_playing.state = PlaybackState::Paused;
         model.apply_snapshot(snapshot(vec![one.clone(), two.clone()]));
         two.now_playing.state = PlaybackState::Playing;
         model.apply_snapshot(snapshot(vec![one, two]));
         assert_eq!(model.selected_player.as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn selected_player_losing_metadata_falls_back_in_either_property_order() {
+        for metadata_first in [false, true] {
+            let mut selected = player("a", PlaybackState::Playing, true);
+            let other = player("b", PlaybackState::Playing, true);
+            let mut model = automatic_model(vec![selected.clone(), other.clone()]);
+            if metadata_first {
+                selected.now_playing.has_usable_metadata = false;
+            } else {
+                selected.now_playing.state = PlaybackState::Stopped;
+            }
+            model.apply_snapshot(snapshot(vec![selected.clone(), other.clone()]));
+            assert!(model.has_active_media());
+            selected.now_playing.has_usable_metadata = false;
+            selected.now_playing.state = PlaybackState::Stopped;
+            model.apply_snapshot(snapshot(vec![other.clone(), selected.clone()]));
+            assert_eq!(model.selected_player.as_deref(), Some("b"));
+            assert!(model.has_active_media());
+            // An old player's metadata returning alone must not steal selection.
+            selected.now_playing.has_usable_metadata = true;
+            for _ in 0..3 {
+                model.apply_snapshot(snapshot(vec![selected.clone(), other.clone()]));
+                assert_eq!(model.selected_player.as_deref(), Some("b"));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_selection_has_no_fallback_until_usable_media_arrives() {
+        let mut selected = player("a", PlaybackState::Playing, true);
+        let mut other = player("b", PlaybackState::Paused, false);
+        let mut model = automatic_model(vec![selected.clone(), other.clone()]);
+        selected.now_playing.has_usable_metadata = false;
+        for _ in 0..3 {
+            model.apply_snapshot(snapshot(vec![selected.clone(), other.clone()]));
+            assert!(model.selected_player.is_none());
+            assert!(!model.has_active_media());
+        }
+        other.now_playing.has_usable_metadata = true;
+        model.apply_snapshot(snapshot(vec![selected, other]));
+        assert_eq!(model.selected_player.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn fallback_is_deterministic_and_prefers_playing_over_paused_media() {
+        for reverse in [false, true] {
+            let mut selected = player("a", PlaybackState::Playing, true);
+            let mut others = vec![
+                player("b", PlaybackState::Paused, true),
+                player("c", PlaybackState::Playing, true),
+                player("d", PlaybackState::Playing, true),
+                player("empty", PlaybackState::Playing, false),
+            ];
+            if reverse {
+                others.reverse();
+            }
+            let mut initial = others.clone();
+            initial.push(selected.clone());
+            let mut model = automatic_model(initial);
+            selected.now_playing.has_usable_metadata = false;
+            others.push(selected);
+            model.apply_snapshot(snapshot(others));
+            assert_eq!(model.selected_player.as_deref(), Some("c"));
+        }
+    }
+
+    #[test]
+    fn manual_mode_retains_selection_even_when_its_metadata_is_cleared() {
+        let mut selected = player("a", PlaybackState::Paused, true);
+        let other = player("b", PlaybackState::Playing, true);
+        let mut model = AppModel::new(
+            AppSettings::default(),
+            snapshot(vec![selected.clone(), other.clone()]),
+        );
+        model.select_player("a".into());
+        selected.now_playing.has_usable_metadata = false;
+        model.apply_snapshot(snapshot(vec![selected, other]));
+        assert_eq!(model.selected_player.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn newer_starts_and_manual_selection_supersede_delayed_metadata() {
+        for manual in [false, true] {
+            let one = player("a", PlaybackState::Paused, true);
+            let mut two = player("b", PlaybackState::Stopped, false);
+            let mut three = player("c", PlaybackState::Stopped, true);
+            let mut model = automatic_model(vec![one.clone(), two.clone(), three.clone()]);
+            two.now_playing.state = PlaybackState::Playing;
+            model.apply_snapshot(snapshot(vec![one.clone(), two.clone(), three.clone()]));
+            if manual {
+                model.select_player("c".into());
+            } else {
+                three.now_playing.state = PlaybackState::Playing;
+                model.apply_snapshot(snapshot(vec![one.clone(), two.clone(), three.clone()]));
+            }
+            two.now_playing.has_usable_metadata = true;
+            model.apply_snapshot(snapshot(vec![two, three, one]));
+            assert_eq!(model.selected_player.as_deref(), Some("c"));
+        }
+    }
+
+    #[test]
+    fn metadata_before_status_waits_for_playback() {
+        let one = player("a", PlaybackState::Paused, true);
+        let mut two = player("b", PlaybackState::Stopped, false);
+        let mut model = automatic_model(vec![one.clone(), two.clone()]);
+        two.now_playing.has_usable_metadata = true;
+        model.apply_snapshot(snapshot(vec![one.clone(), two.clone()]));
+        assert_eq!(model.selected_player.as_deref(), Some("a"));
+        two.now_playing.state = PlaybackState::Playing;
+        model.apply_snapshot(snapshot(vec![one, two]));
+        assert_eq!(model.selected_player.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn idle_startup_preserves_deterministic_selection_and_explicit_event_order() {
+        // Explicit events carry chronology even in the first nonempty snapshot.
+        let mut model = automatic_model(vec![]);
+        model.apply_snapshot(MediaSnapshot {
+            players: vec![
+                player("a", PlaybackState::Playing, true),
+                player("z", PlaybackState::Playing, true),
+            ],
+            playback_changes: vec![
+                ("z".into(), PlaybackState::Playing),
+                ("a".into(), PlaybackState::Playing),
+            ],
+        });
+        assert_eq!(model.selected_player.as_deref(), Some("a"));
+        let mut model = automatic_model(vec![]);
+        model.apply_snapshot(snapshot(vec![]));
+        model.apply_snapshot(snapshot(vec![
+            player("z", PlaybackState::Playing, true),
+            player("a", PlaybackState::Playing, true),
+        ]));
+        assert_eq!(model.selected_player.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn local_track_ids_invalidate_identical_titles_but_remote_urls_remain_reusable() {
+        for source in [
+            ArtworkSource::Local("/music/cover".into()),
+            ArtworkSource::Remote("https://example.com/a".into()),
+        ] {
+            let mut current = player("a", PlaybackState::Playing, true);
+            current.now_playing.artwork_source = Some(source.clone());
+            current.now_playing.track_id = Some("/track/one".into());
+            let mut model = automatic_model(vec![current.clone()]);
+            let old = model.artwork_key().unwrap();
+            assert!(model.apply_artwork(&old, artwork()));
+            current.now_playing.track_id = Some("/track/two".into());
+            model.apply_snapshot(snapshot(vec![current]));
+            if matches!(source, ArtworkSource::Local(_)) {
+                assert_ne!(model.artwork_key().as_ref(), Some(&old));
+                assert!(model.artwork.is_none());
+                assert!(!model.apply_artwork(&old, artwork()));
+            } else {
+                assert_eq!(model.artwork_key().as_ref(), Some(&old));
+                assert!(model.artwork.is_some());
+            }
+        }
     }
 
     #[test]

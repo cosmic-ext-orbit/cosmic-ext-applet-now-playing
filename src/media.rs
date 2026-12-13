@@ -13,6 +13,7 @@ use dbus::message::MatchRule;
 use mpris::{PlaybackStatus, PlayerFinder, TrackID};
 use url::Url;
 
+use crate::artwork::LocalArtworkVersion;
 use crate::fl;
 use crate::model::{ArtworkSource, MediaSnapshot, NowPlayingData, PlaybackState, PlayerInfo};
 
@@ -32,25 +33,6 @@ pub enum MediaCommand {
     SeekForward,
     TogglePlayPause,
     Next,
-}
-
-#[must_use]
-pub fn initial_snapshot() -> MediaSnapshot {
-    let finder = match PlayerFinder::new() {
-        Ok(finder) => finder,
-        Err(error) => {
-            eprintln!("unable to connect to MPRIS: {error}");
-            return MediaSnapshot::default();
-        }
-    };
-
-    match scan(&finder) {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            eprintln!("unable to read initial MPRIS state: {error}");
-            MediaSnapshot::default()
-        }
-    }
 }
 
 pub fn subscription() -> Subscription<MediaSnapshot> {
@@ -199,18 +181,32 @@ fn monitor_loop(output: &mut mpsc::Sender<MediaSnapshot>) {
             break;
         }
 
+        let mut last_file_check = std::time::Instant::now();
         loop {
             if output.is_closed() {
                 return;
             }
 
-            match event_monitor.process_next_batch() {
-                Ok(false) => continue,
-                Ok(true) => {}
+            let refresh = match event_monitor.process_next_batch() {
+                Ok(refresh) => refresh,
                 Err(error) => {
                     eprintln!("unable to process MPRIS events: {error}");
                     break;
                 }
+            };
+
+            if !refresh {
+                if last_file_check.elapsed() >= LISTENER_WAKE_INTERVAL {
+                    last_file_check = std::time::Instant::now();
+                    if let Some(mut snapshot) = last_sent.clone() {
+                        snapshot.playback_changes.clear();
+                        refresh_local_artwork_versions(&mut snapshot);
+                        if !send_snapshot_if_changed(output, &mut last_sent, snapshot) {
+                            return;
+                        }
+                    }
+                }
+                continue;
             }
 
             let snapshot = match scan_with_changes(&finder, event_monitor.take_playback_changes()) {
@@ -380,10 +376,24 @@ fn scan_with_changes(
                 .map(move |player| (player.bus_name().to_owned(), state))
         })
         .collect();
-    Ok(MediaSnapshot {
+    let mut snapshot = MediaSnapshot {
         players: players.iter().map(player_info).collect(),
         playback_changes,
-    })
+    };
+    refresh_local_artwork_versions(&mut snapshot);
+    Ok(snapshot)
+}
+
+// Called only by the monitor thread, including its idle wakeups. No D-Bus
+// polling or decoding is needed to detect a player overwriting a cover in place.
+fn refresh_local_artwork_versions(snapshot: &mut MediaSnapshot) {
+    for player in &mut snapshot.players {
+        let track = &mut player.now_playing;
+        track.local_artwork_version = match &track.artwork_source {
+            Some(ArtworkSource::Local(path)) => LocalArtworkVersion::read(path),
+            _ => None,
+        };
+    }
 }
 
 fn status_from_signal(value: &str) -> Option<PlaybackState> {
@@ -412,7 +422,12 @@ fn now_playing(player: &mpris::Player) -> NowPlayingData {
         };
     };
 
-    if metadata.is_empty() || metadata.track_id() == Some(TrackID::no_track()) {
+    metadata_now_playing(&metadata, state)
+}
+
+fn metadata_now_playing(metadata: &mpris::Metadata, state: PlaybackState) -> NowPlayingData {
+    let track_id = metadata.track_id();
+    if metadata.is_empty() || track_id == Some(TrackID::no_track()) {
         return NowPlayingData {
             state,
             ..NowPlayingData::nothing_playing()
@@ -433,6 +448,8 @@ fn now_playing(player: &mpris::Player) -> NowPlayingData {
         artist,
         state,
         artwork_source: metadata.art_url().and_then(artwork_source),
+        track_id: track_id.map(String::from),
+        local_artwork_version: None,
         has_usable_metadata: true,
     }
 }
@@ -487,6 +504,86 @@ mod tests {
     use crate::model::{ArtworkSource, MediaSnapshot, PlaybackState};
     use dbus::arg::{PropMap, Variant};
     use std::path::PathBuf;
+
+    #[test]
+    fn track_identity_handles_missing_invalid_and_no_track_metadata() {
+        use mpris::{Metadata, MetadataValue};
+        for (id, expected) in [
+            (Some("/track/one"), Some("/track/one")),
+            (Some("invalid track"), None),
+            (None, None),
+        ] {
+            let mut fields = std::collections::HashMap::from([(
+                "xesam:title".to_owned(),
+                MetadataValue::String("Same title".into()),
+            )]);
+            if let Some(id) = id {
+                fields.insert("mpris:trackid".into(), MetadataValue::String(id.into()));
+            }
+            let data = super::metadata_now_playing(&Metadata::from(fields), PlaybackState::Playing);
+            assert!(data.has_usable_metadata);
+            assert_eq!(data.track_id.as_deref(), expected);
+        }
+        let no_track = super::metadata_now_playing(
+            &Metadata::new(mpris::TrackID::no_track().to_string()),
+            PlaybackState::Playing,
+        );
+        assert!(!no_track.has_usable_metadata);
+        assert!(no_track.track_id.is_none());
+        assert!(
+            !super::metadata_now_playing(&Metadata::default(), PlaybackState::Playing)
+                .has_usable_metadata
+        );
+    }
+
+    #[test]
+    fn background_file_refresh_invalidates_local_artwork_without_playback_events() {
+        use crate::artwork::PreparedArtwork;
+        use crate::model::{AppModel, NowPlayingData, PlayerInfo};
+        use crate::settings::AppSettings;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cover");
+        std::fs::write(&path, b"old").unwrap();
+        let mut snapshot = MediaSnapshot {
+            players: vec![PlayerInfo {
+                id: "a".into(),
+                identity: "Player".into(),
+                now_playing: NowPlayingData {
+                    has_usable_metadata: true,
+                    artwork_source: Some(ArtworkSource::Local(path.clone())),
+                    ..NowPlayingData::nothing_playing()
+                },
+            }],
+            ..MediaSnapshot::default()
+        };
+        super::refresh_local_artwork_versions(&mut snapshot);
+        let mut model = AppModel::new(AppSettings::default(), snapshot.clone());
+        let old_key = model.artwork_key().unwrap();
+        let prepared = PreparedArtwork {
+            path: path.clone(),
+            handle: cosmic::widget::icon::from_raster_pixels(1, 1, vec![0, 0, 0, 255]),
+            color: None,
+        };
+        assert!(model.apply_artwork(&old_key, prepared.clone()));
+        let unchanged = snapshot.clone();
+        super::refresh_local_artwork_versions(&mut snapshot);
+        assert!(!snapshot_has_changed(Some(&unchanged), &snapshot));
+        std::fs::write(&path, b"new longer content").unwrap();
+        super::refresh_local_artwork_versions(&mut snapshot);
+        assert!(snapshot_has_changed(Some(&unchanged), &snapshot));
+        assert!(snapshot.playback_changes.is_empty());
+        model.apply_snapshot(snapshot.clone());
+        assert!(model.artwork.is_none());
+        assert!(!model.apply_artwork(&old_key, prepared));
+        std::fs::remove_file(&path).unwrap();
+        super::refresh_local_artwork_versions(&mut snapshot);
+        assert!(
+            snapshot.players[0]
+                .now_playing
+                .local_artwork_version
+                .is_none()
+        );
+    }
 
     fn changed_properties(names: &[&str]) -> PropMap {
         names
